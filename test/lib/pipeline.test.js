@@ -3437,6 +3437,60 @@ describe('Pipeline Model', () => {
         });
     });
 
+    describe('child pipeline reconciliation', () => {
+        it('uses the child repository admin token when an earlier parent admin cannot access the repository', async () => {
+            const childPipeline = getChildPipelineMock({ ...childPipelineGitHubFooConfig, state: 'ACTIVE' });
+            const notFoundError = new Error('Cannot find repository');
+            const batman = {
+                unsealToken: sinon.stub().resolves('batman-token'),
+                getPermissions: sinon.stub()
+            };
+            const robin = {
+                unsealToken: sinon.stub().resolves('robin-token'),
+                getPermissions: sinon.stub().resolves({ admin: true })
+            };
+
+            notFoundError.statusCode = 404;
+            pipeline.admins = { batman: true, robin: true };
+            userFactoryMock.get.withArgs({ username: 'batman', scmContext }).resolves(batman);
+            userFactoryMock.get.withArgs({ username: 'robin', scmContext }).resolves(robin);
+            pipelineFactoryMock.scm.parseUrl.resetBehavior();
+            pipelineFactoryMock.scm.parseUrl.onCall(0).rejects(notFoundError);
+            pipelineFactoryMock.scm.parseUrl.onCall(1).resolves(childPipelineGitHubFooConfig.scmUri);
+
+            const syncPromises = await pipeline._createOrUpdateOrMigrateChildPipelines(
+                scmContext,
+                [SCM_URL_GITHUB_FOO],
+                [childPipeline],
+                [],
+                { [scmContext]: 'parent-token' },
+                { admins: pipeline.admins, adminUserIds, configPipelineId: testId }
+            );
+
+            await Promise.all(syncPromises);
+
+            assert.deepEqual(pipelineFactoryMock.scm.parseUrl.getCall(0).args[0], {
+                scmContext,
+                checkoutUrl: SCM_URL_GITHUB_FOO,
+                token: 'batman-token'
+            });
+            assert.deepEqual(pipelineFactoryMock.scm.parseUrl.getCall(1).args[0], {
+                scmContext,
+                checkoutUrl: SCM_URL_GITHUB_FOO,
+                token: 'robin-token'
+            });
+            assert.calledOnceWithExactly(robin.getPermissions, childPipelineGitHubFooConfig.scmUri);
+            assert.calledOnceWithExactly(scmMock.decorateUrl, {
+                scmUri: childPipelineGitHubFooConfig.scmUri,
+                scmContext,
+                token: 'robin-token'
+            });
+            assert.calledOnce(childPipeline.sync);
+            assert.notCalled(childPipeline.deactivate);
+            assert.equal(childPipeline.state, 'ACTIVE');
+        });
+    });
+
     describe('get admin', () => {
         beforeEach(() => {
             scmMock.getReadOnlyInfo
