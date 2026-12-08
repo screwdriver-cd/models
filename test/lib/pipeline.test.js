@@ -2088,6 +2088,51 @@ describe('Pipeline Model', () => {
             });
         });
 
+        it('resolves a GHEC child URL with the next admin token when the first admin cannot access it', async () => {
+            const notFoundError = new Error('Cannot find repository');
+            const batman = {
+                unsealToken: sinon.stub().resolves('batman-token'),
+                getPermissions: sinon.stub()
+            };
+            const robin = {
+                unsealToken: sinon.stub().resolves('robin-token'),
+                getPermissions: sinon.stub().resolves({ admin: true })
+            };
+            const validationError = new Error('"value" is required');
+
+            notFoundError.statusCode = 404;
+            validationError.name = 'ValidationError';
+            pipeline.admins = { batman: true, robin: true };
+            pipeline.scmContext = SCM_CONTEXT_GHEC;
+            Object.defineProperty(pipeline, 'token', { value: Promise.resolve('parent-token') });
+            userFactoryMock.get.withArgs({ username: 'batman', scmContext: SCM_CONTEXT_GHEC }).resolves(batman);
+            userFactoryMock.get.withArgs({ username: 'robin', scmContext: SCM_CONTEXT_GHEC }).resolves(robin);
+            scmMock.getScmContext.withArgs({ hostname: 'github.com' }).returns(validationError);
+            scmMock.getReadOnlyInfo.withArgs({ scmContext: SCM_CONTEXT_GHEC }).returns({ enabled: false });
+            pipelineFactoryMock.scm.parseUrl
+                .withArgs(sinon.match({ checkoutUrl: SCM_URL_GITHUB_FOO, token: 'batman-token' }))
+                .rejects(notFoundError);
+            pipelineFactoryMock.scm.parseUrl
+                .withArgs(sinon.match({ checkoutUrl: SCM_URL_GITHUB_FOO, token: 'robin-token' }))
+                .resolves(childPipelineGitHubFooConfig.scmUri);
+            pipelineFactoryMock.list.withArgs({ params: { configPipelineId: testId } }).resolves([]);
+            pipelineFactoryMock.get.withArgs({ scmUri: childPipelineGitHubFooConfig.scmUri }).resolves(null);
+            pipelineFactoryMock.create.resolves({ id: 98765, sync: sinon.stub().resolves() });
+
+            await pipeline._syncChildPipelines([SCM_URL_GITHUB_FOO]);
+
+            assert.calledWithExactly(robin.getPermissions, childPipelineGitHubFooConfig.scmUri);
+            assert.equal(robin.getPermissions.callCount, 2);
+            assert.notCalled(batman.getPermissions);
+            assert.calledOnceWithExactly(scmMock.decorateUrl, {
+                scmUri: childPipelineGitHubFooConfig.scmUri,
+                scmContext: SCM_CONTEXT_GHEC,
+                token: 'robin-token'
+            });
+            assert.calledOnce(pipelineFactoryMock.create);
+            assert.equal(pipelineFactoryMock.scm.parseUrl.callCount, 4);
+        });
+
         it('skips child pipelines for a GHEC-style parent context when the scmUrl cannot be parsed by the parent context', () => {
             const parsedYaml = hoek.clone(EXTERNAL_PARSED_YAML);
             const ghecBuildClusters = sdBuildClusters.map(cluster => ({ ...cluster, scmContext: SCM_CONTEXT_GHEC }));
