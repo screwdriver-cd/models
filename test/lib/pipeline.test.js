@@ -380,6 +380,14 @@ describe('Pipeline Model', () => {
             get: sinon.stub(),
             getPullRequestJobsForPipelineSync: sinon.stub()
         };
+        // syncPR loads one PR's jobs with a name search: answer it from the PR jobs a test sets up,
+        // keeping the jobs whose name starts with the searched prefix, as the datastore would
+        jobFactoryMock.list.withArgs(sinon.match.has('search')).callsFake(async ({ search }) => {
+            const prefix = search.keyword.replace(/%$/, '');
+            const prJobs = (await jobFactoryMock.getPullRequestJobsForPipelineSync({})) || [];
+
+            return prJobs.filter(j => j.name.startsWith(prefix));
+        });
         eventFactoryMock = {
             list: sinon.stub()
         };
@@ -2685,6 +2693,38 @@ describe('Pipeline Model', () => {
             });
         });
 
+        it('unarchives its archived PR jobs even when the PR is missing from the open PR list', () => {
+            prJob.archived = true;
+            jobFactoryMock.list.resolves([mainJob]); // pipeline jobs
+            jobFactoryMock.getPullRequestJobsForPipelineSync.resolves([prJob]); // pull request jobs
+            scmMock.getOpenedPRs.resolves([]);
+
+            return pipeline.syncPR(1).then(() => {
+                assert.notCalled(jobFactoryMock.create);
+                assert.called(prJob.update);
+                assert.isFalse(prJob.archived);
+            });
+        });
+
+        it('loads only its own PR jobs, archived ones included', async () => {
+            const archivedJob = { name: 'PR-1:main', archived: true };
+            const otherCaseJob = { name: 'pr-1:main', archived: false };
+            const searchConfig = {
+                params: { pipelineId: testId },
+                search: { field: 'name', keyword: 'PR-1:%' },
+                sortBy: 'id',
+                sort: 'ascending'
+            };
+
+            jobFactoryMock.list.withArgs(searchConfig).resolves([archivedJob, otherCaseJob]);
+
+            const prJobs = await pipeline._getPRJobs(1);
+
+            assert.deepEqual(prJobs, [archivedJob]);
+            assert.calledWith(jobFactoryMock.list, searchConfig);
+            assert.notCalled(jobFactoryMock.getPullRequestJobsForPipelineSync);
+        });
+
         it('update PR config with PR stage', () => {
             parserMock.withArgs(parserConfig).resolves(PARSED_YAML_WITH_STAGES);
             const mainModelMock = {
@@ -3381,6 +3421,53 @@ describe('Pipeline Model', () => {
             return pipeline.syncPRs().then(() => {
                 assert.notCalled(jobFactoryMock.create);
             });
+        });
+
+        it('syncs at most 10 pull requests at a time', async () => {
+            // PR-1 (prJob) is not in the list, so it is closed and should be archived
+            const openedPRs = Array.from({ length: 25 }, (_, i) => ({ name: `PR-${i + 2}`, ref: 'abc' }));
+            let inFlight = 0;
+            let maxInFlight = 0;
+            const expectedPrNums = openedPRs.map(openedPR => openedPR.name.slice(3));
+
+            scmMock.getOpenedPRs.resolves(openedPRs);
+            sinon.stub(pipeline, 'syncPR').callsFake(async () => {
+                inFlight += 1;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+                await new Promise(resolve => {
+                    setImmediate(resolve);
+                });
+                inFlight -= 1;
+            });
+
+            await pipeline.syncPRs();
+
+            assert.equal(maxInFlight, 10);
+            assert.deepEqual(pipeline.syncPR.args.flat(), expectedPrNums);
+            assert.equal(prJob.archived, true);
+        });
+
+        it('does not archive closed PR jobs if syncing an open pull request fails', async () => {
+            const testError = new Error('secondary rate limit');
+
+            scmMock.getOpenedPRs.resolves([
+                { name: 'PR-2', ref: 'abc' },
+                { name: 'PR-3', ref: 'abc' }
+            ]);
+            const syncPRStub = sinon.stub(pipeline, 'syncPR');
+
+            syncPRStub.withArgs('2').resolves(null);
+            syncPRStub.withArgs('3').rejects(testError);
+
+            try {
+                await pipeline.syncPRs();
+                assert.fail('should not get here');
+            } catch (err) {
+                assert.equal(err, testError);
+            }
+
+            assert.equal(prJob.archived, false);
+            assert.notCalled(prJob.update);
         });
 
         it('does not syncPRs if pipeline is being deleted', () => {
